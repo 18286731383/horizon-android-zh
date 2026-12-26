@@ -59,6 +59,25 @@ jobs:
           cd "$SRC"
           rustup show
           rustup target add aarch64-linux-android
+      - name: Pin the download manifest to the engine-pinned Minecraft release
+        run: |
+          cd "$SRC"
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("tools/android_prepare.py")
+          text = path.read_text(encoding="utf-8")
+          old = "    lab.download(entry['url'], manifest_path, entry['sha1'])\n"
+          new = (
+              "    pinned = pins.get('manifest_sha1')\n"
+              "    if pinned:\n"
+              "        url = f'https://piston-meta.mojang.com/v1/packages/{pinned}/{version}.json'\n"
+              "        lab.download(url, manifest_path, pinned)\n"
+              "    else:\n"
+              "        lab.download(entry['url'], manifest_path, entry['sha1'])\n"
+          )
+          assert old in text, "manifest download line not found"
+          path.write_text(text.replace(old, new, 1), encoding="utf-8")
+          PY
       - name: Prepare game tables (downloads official Minecraft files)
         run: |
           cd "$SRC"
