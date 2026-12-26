@@ -1,0 +1,571 @@
+diff --git a/crates/horizon-client/src/android/launcher_pages.rs b/crates/horizon-client/src/android/launcher_pages.rs
+index 7bd336a..83ed013 100644
+--- a/crates/horizon-client/src/android/launcher_pages.rs
++++ b/crates/horizon-client/src/android/launcher_pages.rs
+@@ -1218,7 +1218,9 @@ impl Launcher {
+             self.renderer = Some(r);
+             return Ok(());
+         };
++        horizon_client::launcher_i18n::begin_launcher();
+         let result = self.draw_pages_with(&mut r, &gui);
++        horizon_client::launcher_i18n::end_launcher();
+         if result.is_ok() {
+             crate::android::first_frame_shown();
+         }
+diff --git a/crates/horizon-client/src/android/platform.rs b/crates/horizon-client/src/android/platform.rs
+index bc5570f..d60518b 100644
+--- a/crates/horizon-client/src/android/platform.rs
++++ b/crates/horizon-client/src/android/platform.rs
+@@ -766,3 +766,25 @@ pub fn apply_high_refresh_rate(preferred_hz: u16) {
+         Ok(())
+     });
+ }
++
++/// The Android system language as a BCP 47 language code (for example
++/// `zh` or `en`), from `java.util.Locale.getDefault()`.
++pub fn system_language() -> String {
++    with_context(|env, _activity| {
++        let locale = env
++            .call_static_method(
++                "java/util/Locale",
++                "getDefault",
++                "()Ljava/util/Locale;",
++                &[],
++            )?
++            .l()?;
++        let language = env
++            .call_method(&locale, "getLanguage", "()Ljava/lang/String;", &[])?
++            .l()?;
++        let language = jni::objects::JString::from(language);
++        let language: String = env.get_string(&language)?.into();
++        Ok(language)
++    })
++    .unwrap_or_default()
++}
+diff --git a/crates/horizon-client/src/android_main.rs b/crates/horizon-client/src/android_main.rs
+index 0aacf3f..d3cd4b4 100644
+--- a/crates/horizon-client/src/android_main.rs
++++ b/crates/horizon-client/src/android_main.rs
+@@ -274,6 +274,11 @@ fn android_main(app: AndroidApp) {
+         }
+     }
+     let mut launcher = launcher::Launcher::new(home.clone());
++    // The launcher's Simplified Chinese UI follows the phone's language.
++    let language = platform::system_language();
++    if language.to_ascii_lowercase().starts_with("zh") {
++        horizon_client::launcher_i18n::set_chinese(true);
++    }
+     let result = android_event_loop()
+         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+         .and_then(|events| events.run_app(&mut launcher).map_err(Into::into));
+diff --git a/crates/horizon-client/src/launcher_i18n.rs b/crates/horizon-client/src/launcher_i18n.rs
+new file mode 100644
+index 0000000..d07bf3c
+--- /dev/null
++++ b/crates/horizon-client/src/launcher_i18n.rs
+@@ -0,0 +1,238 @@
++//! Simplified Chinese strings for the Android launcher.
++//!
++//! The Android launcher draws its screens in Rust (`android/launcher_pages.rs`)
++//! with the English strings written next to each `ui.text(...)` call. This
++//! module maps those strings, and the formatted messages built with
++//! `format!`, onto the translations in `assets/horizon/launcher_zh_cn.json`.
++//!
++//! Translation is only active while the launcher draws a frame
++//! ([`begin_launcher`] / [`end_launcher`]); the game HUD, which shares the
++//! same `Ui` text pipeline, keeps its own in-game language pack.
++//! The Chinese text is drawn with the bundled Noto Sans SC subset face; see
++//! `ui_theme::Fonts::pick`.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++static CHINESE: AtomicBool = AtomicBool::new(false);
++static ENABLED: AtomicBool = AtomicBool::new(false);
++
++const TABLE: &str = include_str!("../assets/horizon/launcher_zh_cn.json");
++
++/// The player's system language is Chinese.
++pub fn set_chinese(on: bool) {
++    CHINESE.store(on, Ordering::Relaxed);
++}
++
++/// Whether the launcher should show Simplified Chinese.
++pub fn chinese() -> bool {
++    CHINESE.load(Ordering::Relaxed)
++}
++
++/// Called when the launcher starts drawing a frame.
++pub fn begin_launcher() {
++    ENABLED.store(chinese(), Ordering::Relaxed);
++}
++
++/// Called when the launcher has finished drawing a frame.
++pub fn end_launcher() {
++    ENABLED.store(false, Ordering::Relaxed);
++}
++
++/// Translation is active right now.
++pub fn enabled() -> bool {
++    ENABLED.load(Ordering::Relaxed)
++}
++
++/// A message with `{}` or `{name}` placeholders, as the launcher would have
++/// printed it in English, and the Chinese text it becomes.
++struct Template {
++    /// Literal pieces around the placeholders; `parts.len() == tokens.len() + 1`.
++    parts: Vec<String>,
++    /// Placeholder name in English order; `None` for the positional `{}`.
++    tokens: Vec<Option<String>>,
++    zh: String,
++}
++
++impl Template {
++    fn new(en: &str, zh: String) -> Option<Self> {
++        let mut parts = vec![String::new()];
++        let mut tokens = Vec::new();
++        let mut rest = en;
++        while let Some(start) = rest.find('{') {
++            let (head, tail) = rest.split_at(start);
++            parts.last_mut()?.push_str(head);
++            let end = tail.find('}')?;
++            let inside = &tail[1..end];
++            let name = inside.split(':').next().unwrap_or("");
++            if !name
++                .chars()
++                .all(|c| c.is_ascii_alphanumeric() || c == '_')
++            {
++                return None;
++            }
++            tokens.push(if name.is_empty() {
++                None
++            } else {
++                Some(name.to_owned())
++            });
++            parts.push(String::new());
++            rest = &tail[end + 1..];
++        }
++        parts.last_mut()?.push_str(rest);
++        if tokens.is_empty() {
++            return None;
++        }
++        Some(Self { parts, tokens, zh })
++    }
++
++    /// Fills the Chinese message when `text` is this template in English.
++    fn fill(&self, text: &str) -> Option<String> {
++        let first = &self.parts[0];
++        if !text.starts_with(first.as_str()) {
++            return None;
++        }
++        let mut pos = first.len();
++        let mut values: Vec<String> = Vec::with_capacity(self.tokens.len());
++        for i in 0..self.tokens.len() {
++            let literal = &self.parts[i + 1];
++            let value_end = if i + 1 == self.tokens.len() {
++                if !text.ends_with(literal.as_str()) {
++                    return None;
++                }
++                text.len() - literal.len()
++            } else {
++                let rel = text[pos..].find(literal.as_str())?;
++                pos + rel
++            };
++            if value_end < pos {
++                return None;
++            }
++            values.push(text[pos..value_end].to_owned());
++            pos = value_end + literal.len();
++        }
++        if pos != text.len() {
++            return None;
++        }
++        let mut by_name: HashMap<&str, &str> = HashMap::new();
++        let mut positional: Vec<&str> = Vec::new();
++        for (token, value) in self.tokens.iter().zip(&values) {
++            // A value that is itself a launcher string (a renderer name, a
++            // mode label) is shown in Chinese too.
++            let value = tables().exact.get(value).map_or(value.as_str(), String::as_str);
++            match token {
++                Some(name) => {
++                    by_name.insert(name.as_str(), value);
++                }
++                None => positional.push(value),
++            }
++        }
++        let mut out = String::with_capacity(self.zh.len() + 16);
++        let mut rest = self.zh.as_str();
++        let mut next_positional = 0;
++        while let Some(start) = rest.find('{') {
++            out.push_str(&rest[..start]);
++            let tail = &rest[start..];
++            let end = tail.find('}')?;
++            let inside = &tail[1..end];
++            let name = inside.split(':').next().unwrap_or("");
++            if name.is_empty() {
++                out.push_str(positional.get(next_positional)?);
++                next_positional += 1;
++            } else {
++                out.push_str(by_name.get(name)?);
++            }
++            rest = &tail[end + 1..];
++        }
++        out.push_str(rest);
++        Some(out)
++    }
++}
++
++struct Tables {
++    exact: HashMap<String, String>,
++    templates: Vec<Template>,
++    /// English text that is not a launcher string, or its translation.
++    cache: Mutex<HashMap<String, Option<String>>>,
++}
++
++fn tables() -> &'static Tables {
++    static TABLES: OnceLock<Tables> = OnceLock::new();
++    TABLES.get_or_init(|| {
++        let raw: HashMap<String, String> = serde_json::from_str(TABLE).unwrap_or_default();
++        let mut exact = HashMap::new();
++        let mut templates = Vec::new();
++        for (en, zh) in raw {
++            if en.contains('{') {
++                if let Some(template) = Template::new(&en, zh) {
++                    templates.push(template);
++                }
++            } else {
++                exact.insert(en, zh);
++            }
++        }
++        Tables {
++            exact,
++            templates,
++            cache: Mutex::new(HashMap::new()),
++        }
++    })
++}
++
++/// The launcher's English text in Simplified Chinese.
++///
++/// `None` when translation is off, or when `text` is not a launcher string
++/// (a file name, a player name, a message from a server).
++pub fn translate(text: &str) -> Option<String> {
++    if !enabled() || text.is_empty() {
++        return None;
++    }
++    let tables = tables();
++    if let Some(zh) = tables.exact.get(text) {
++        return Some(zh.clone());
++    }
++    if let Ok(cache) = tables.cache.lock() {
++        if let Some(hit) = cache.get(text) {
++            return hit.clone();
++        }
++    }
++    let found = tables.templates.iter().find_map(|tpl| tpl.fill(text));
++    if let Ok(mut cache) = tables.cache.lock() {
++        if cache.len() > 4096 {
++            cache.clear();
++        }
++        cache.insert(text.to_owned(), found.clone());
++    }
++    found
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn exact_and_formatted_strings() {
++        let tables = tables();
++        assert_eq!(
++            tables.exact.get("Cancel").map(String::as_str),
++            Some("取消")
++        );
++        let tpl = tables
++            .templates
++            .iter()
++            .find(|t| t.zh.starts_with("第 ") && t.zh.ends_with(" 步"))
++            .expect("Step template");
++        assert_eq!(
++            tpl.fill("Step 2 of 3").as_deref(),
++            Some("第 2 / 3 步")
++        );
++        assert_eq!(tpl.fill("Stepped"), None);
++    }
++
++    #[test]
++    fn disabled_by_default() {
++        assert!(!enabled());
++        assert_eq!(translate("Cancel"), None);
++    }
++}
+diff --git a/crates/horizon-client/src/lib.rs b/crates/horizon-client/src/lib.rs
+index 0cccc7a..343824b 100644
+--- a/crates/horizon-client/src/lib.rs
++++ b/crates/horizon-client/src/lib.rs
+@@ -140,6 +140,7 @@ pub mod title;
+ pub mod toasts;
+ pub mod ui_text;
+ pub mod ui_theme;
++pub mod launcher_i18n;
+ pub mod vanillagen;
+ pub mod win_screen;
+ pub mod world_spawn;
+diff --git a/crates/horizon-client/src/ui_theme.rs b/crates/horizon-client/src/ui_theme.rs
+index 823c35d..2b65e20 100644
+--- a/crates/horizon-client/src/ui_theme.rs
++++ b/crates/horizon-client/src/ui_theme.rs
+@@ -155,6 +155,9 @@ pub enum Icon {
+ 
+ struct Fonts {
+     faces: [FontRef<'static>; 4],
++    /// Simplified Chinese glyphs, for text the bundled faces do not cover
++    /// (the Android launcher's Chinese translations).
++    cjk: FontRef<'static>,
+ }
+ impl Fonts {
+     fn load() -> Self {
+@@ -171,21 +174,44 @@ impl Fonts {
+                 f(horizon_theme::fonts::GOOGLE_SANS_SEMIBOLD),
+                 f(horizon_theme::fonts::GEIST_MONO),
+             ],
++            cjk: f(horizon_theme::fonts::NOTO_SANS_SC_SUBSET),
+         }
+     }
+     fn face(&self, f: Face) -> &FontRef<'static> {
+         &self.faces[f as usize]
+     }
++    /// The font and glyph for a character: the face's own when it has the
++    /// glyph, the bundled Simplified Chinese subset otherwise.
++    fn pick(&self, f: Face, ch: char) -> (ab_glyph::GlyphId, bool) {
++        let id = self.face(f).glyph_id(ch);
++        if id.0 != 0 || ch.is_whitespace() {
++            return (id, false);
++        }
++        let id = self.cjk.glyph_id(ch);
++        if id.0 != 0 {
++            (id, true)
++        } else {
++            (self.face(f).glyph_id(ch), false)
++        }
++    }
+     /// The ab_glyph scale for an em size in pixels.
+     fn scale(&self, f: Face, px: f32) -> PxScale {
+-        let font = self.face(f);
++        self.scale_for(f, false, px)
++    }
++    /// The font a glyph is drawn with: its face, or the Chinese subset.
++    fn font(&self, f: Face, cjk: bool) -> &FontRef<'static> {
++        if cjk { &self.cjk } else { self.face(f) }
++    }
++    /// The ab_glyph scale for a font chosen by [`Fonts::pick`].
++    fn scale_for(&self, f: Face, cjk: bool, px: f32) -> PxScale {
++        let font = self.font(f, cjk);
+         let upem = font.units_per_em().unwrap_or(1000.0);
+         PxScale::from(px * font.height_unscaled() / upem)
+     }
+ }
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ enum Key {
+-    Glyph(Face, u16, u16),
++    Glyph(Face, u16, u16, bool),
+     /// A quarter disc (`0`) or a quarter ring of `(radius_px, thickness_px)`.
+     Corner(u16, u16),
+     /// A supersampled vector icon at this pixel size.
+@@ -667,15 +693,27 @@ impl Cache {
+             h,
+         })
+     }
+-    fn glyph(&mut self, atlas: &HudAtlas, face: Face, id: ab_glyph::GlyphId, px: f32) -> Cached {
++    fn glyph(
++        &mut self,
++        atlas: &HudAtlas,
++        face: Face,
++        id: ab_glyph::GlyphId,
++        px: f32,
++        cjk: bool,
++    ) -> Cached {
+         let size = (px * 4.0).round() as u16;
+-        let key = Key::Glyph(face, id.0, size);
++        let key = Key::Glyph(face, id.0, size, cjk);
+         if let Some(c) = self.entries.get(&key) {
+             return *c;
+         }
+-        let scale = self.fonts.scale(face, f32::from(size) / 4.0);
++        let scale = self.fonts.scale_for(face, cjk, f32::from(size) / 4.0);
+         let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+-        let made = match self.fonts.face(face).outline_glyph(glyph) {
++        let outline = if cjk {
++            self.fonts.cjk.outline_glyph(glyph)
++        } else {
++            self.fonts.face(face).outline_glyph(glyph)
++        };
++        let made = match outline {
+             Some(outline) => {
+                 let b = outline.px_bounds();
+                 let (w, h) = (b.width() as u32, b.height() as u32);
+@@ -977,27 +1015,44 @@ impl<'a> Ui<'a> {
+         if text.is_empty() || width <= 0.0 {
+             return String::new();
+         }
++        let translated;
++        let text = if let Some(zh) = crate::launcher_i18n::translate(text) {
++            translated = zh;
++            translated.as_str()
++        } else {
++            text
++        };
+         let px = (size * self.density * 4.0).round() / 4.0;
+         let max_px = width * self.density;
+         with_cache(self.atlas, |cache| {
+-            let font = cache.fonts.face(face);
+-            let scaled = font.as_scaled(cache.fonts.scale(face, px));
+             let mut total = 0.0;
+-            let mut prev = None;
++            let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
+             for ch in text.chars() {
+-                let id = font.glyph_id(ch);
+-                if let Some(p) = prev {
+-                    total += scaled.kern(p, id);
++                let (id, cjk) = cache.fonts.pick(face, ch);
++                let scaled = cache.fonts.font(face, cjk).as_scaled(cache.fonts.scale_for(face, cjk, px));
++                if let Some((p, pcjk)) = prev {
++                    if pcjk == cjk {
++                        total += scaled.kern(p, id);
++                    }
+                 }
+                 total += scaled.h_advance(id);
+-                prev = Some(id);
++                prev = Some((id, cjk));
+             }
+             if total <= max_px {
+                 return text.to_owned();
+             }
++            let fonts = &cache.fonts;
+             crate::ui_text::fit(text, max_px, |previous, ch| {
+-                let id = font.glyph_id(ch);
+-                previous.map_or(0.0, |p| scaled.kern(font.glyph_id(p), id)) + scaled.h_advance(id)
++                let (id, cjk) = fonts.pick(face, ch);
++                let f = fonts.font(face, cjk).as_scaled(fonts.scale_for(face, cjk, px));
++                let kern = match previous {
++                    Some(p) => {
++                        let (pid, pcjk) = fonts.pick(face, p);
++                        if pcjk == cjk { f.kern(pid, id) } else { 0.0 }
++                    }
++                    None => 0.0,
++                };
++                kern + f.h_advance(id)
+             })
+         })
+     }
+@@ -2137,19 +2192,27 @@ impl<'a> Ui<'a> {
+     // ---- text ----
+     /// The advance of `text` in dp.
+     pub fn measure(&self, face: Face, size: f32, text: &str) -> f32 {
++        let translated;
++        let text = if let Some(zh) = crate::launcher_i18n::translate(text) {
++            translated = zh;
++            translated.as_str()
++        } else {
++            text
++        };
+         let px = (size * self.density * 4.0).round() / 4.0;
+         with_cache(self.atlas, |c| {
+-            let font = c.fonts.face(face);
+-            let scaled = font.as_scaled(c.fonts.scale(face, px));
+             let mut w = 0.0;
+-            let mut prev = None;
++            let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
+             for ch in text.chars() {
+-                let id = font.glyph_id(ch);
+-                if let Some(p) = prev {
+-                    w += scaled.kern(p, id);
++                let (id, cjk) = c.fonts.pick(face, ch);
++                let scaled = c.fonts.font(face, cjk).as_scaled(c.fonts.scale_for(face, cjk, px));
++                if let Some((p, pcjk)) = prev {
++                    if pcjk == cjk {
++                        w += scaled.kern(p, id);
++                    }
+                 }
+                 w += scaled.h_advance(id);
+-                prev = Some(id);
++                prev = Some((id, cjk));
+             }
+             w / self.density
+         })
+@@ -2167,6 +2230,13 @@ impl<'a> Ui<'a> {
+         color: u32,
+         text: &str,
+     ) -> f32 {
++        let translated;
++        let text = if let Some(zh) = crate::launcher_i18n::translate(text) {
++            translated = zh;
++            translated.as_str()
++        } else {
++            text
++        };
+         let (dy, alpha) = self.stagger_transform(x, y, 60.0, line);
+         let y = y + dy;
+         let color = if alpha < 0.999 {
+@@ -2193,23 +2263,26 @@ impl<'a> Ui<'a> {
+             };
+             let baseline = y0 + ((box_px - (ascent - descent)) / 2.0 + ascent).round();
+             let mut pen = x0;
+-            let mut prev = None;
++            let mut prev: Option<(ab_glyph::GlyphId, bool)> = None;
+             for ch in text.chars() {
+-                let (id, advance, kern) = {
+-                    let font = c.fonts.face(face);
+-                    let id = font.glyph_id(ch);
+-                    let f = font.as_scaled(scale);
+-                    (id, f.h_advance(id), prev.map_or(0.0, |p| f.kern(p, id)))
++                let (id, cjk) = c.fonts.pick(face, ch);
++                let (advance, kern) = {
++                    let f = c.fonts.font(face, cjk).as_scaled(c.fonts.scale_for(face, cjk, px));
++                    let kern = match prev {
++                        Some((p, pcjk)) if pcjk == cjk => f.kern(p, id),
++                        _ => 0.0,
++                    };
++                    (f.h_advance(id), kern)
+                 };
+                 pen += kern;
+                 if real && !ch.is_whitespace() {
+-                    let g = c.glyph(atlas, face, id, px);
++                    let g = c.glyph(atlas, face, id, px, cjk);
+                     if let Some(rect) = g.rect {
+                         quads.push(((pen + g.left).round(), baseline + g.top, rect));
+                     }
+                 }
+                 pen += advance;
+-                prev = Some(id);
++                prev = Some((id, cjk));
+             }
+             (pen - x0) / density
+         });
+@@ -3859,7 +3932,7 @@ mod tests {
+             let glyph = cache.fonts.face(Face::Regular).glyph_id('A');
+             assert!(
+                 cache
+-                    .glyph(&atlas, Face::Regular, glyph, 16.0)
++                    .glyph(&atlas, Face::Regular, glyph, 16.0, false)
+                     .rect
+                     .is_some()
+             );
+diff --git a/crates/horizon-theme/src/lib.rs b/crates/horizon-theme/src/lib.rs
+index 2c86c1f..5adb3af 100644
+--- a/crates/horizon-theme/src/lib.rs
++++ b/crates/horizon-theme/src/lib.rs
+@@ -41,6 +41,10 @@ pub mod fonts {
+     pub const GOOGLE_SANS_MEDIUM: &[u8] = include_bytes!("../fonts/GoogleSans-Medium.ttf");
+     pub const GOOGLE_SANS_SEMIBOLD: &[u8] = include_bytes!("../fonts/GoogleSans-SemiBold.ttf");
+     pub const GOOGLE_SANS_BOLD: &[u8] = include_bytes!("../fonts/GoogleSans-Bold.ttf");
++    /// Simplified Chinese glyphs for the launcher's translated text, cut to
++    /// the characters the translations use from Noto Sans SC (OFL, see
++    /// `fonts/OFL-NotoSansSC.txt`).
++    pub const NOTO_SANS_SC_SUBSET: &[u8] = include_bytes!("../fonts/NotoSansSC-Subset.ttf");
+ }
+ 
+ /// The launcher's pixel icons: Pixelarticons (MIT, `icons/pixel/LICENSE-pixelarticons.txt`), 24
