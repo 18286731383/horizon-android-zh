@@ -2,6 +2,12 @@
 
 基于 [GoyDevv/Horizon-Android](https://github.com/GoyDevv/Horizon-Android) v1.0.1 的**非官方**汉化补丁，不包含游戏资源，也不代表 Mojang 或 Microsoft。
 
+## 直接下载安装包
+
+已经在 Releases 发布 arm64-v8a 中文版 APK（39.9 MB）：
+
+https://github.com/18286731383/horizon-android-zh/releases/latest
+
 ## 怎样得到中文 APK
 
 1. 在仓库 **Actions** 页打开左侧的 **Build Horizon Chinese APK**
